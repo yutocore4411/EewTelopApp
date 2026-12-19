@@ -1,0 +1,618 @@
+using System;
+using System.Collections;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Media;
+using System.Net.WebSockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace EewTelopApp
+{
+    public partial class Form1 : Form
+    {
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+        private static extern long mciSendString(string strCommand, StringBuilder? strReturn, int iReturnLength, IntPtr hwndCallback);
+
+        private string _currentEewId = "";
+        private string _hypocenterName = "";
+        private double _hypoLat = 35.6;
+        private double _hypoLon = 140.1;
+
+        // 重複なしで対象都道府県を保持するリスト（非ジェネリック）
+        private ArrayList _warnedPrefectures = new ArrayList();
+
+        private bool _isAlertActive = false;
+        private bool _isPreRedTelop = false;
+
+        // 都道府県名(string) -> ArrayList(PointF[]) のハッシュテーブル
+        private Hashtable _geoPolygons = new Hashtable();
+
+        private CancellationTokenSource? _wsCts;
+        private string _mp3Path = "";
+        private string _wavPath = "";
+        private SoundPlayer? _wavPlayer;
+        private System.Windows.Forms.Timer _autoResetTimer;
+
+        public Form1()
+        {
+            InitializeComponent();
+            this.DoubleBuffered = true;
+            this.ClientSize = new Size(1280, 360);
+            this.Text = "緊急地震速報（警報）モニター [Tキー: テスト発動 / Rキー: リセット]";
+            this.BackColor = Color.FromArgb(10, 35, 70);
+
+            LoadJapanGeoJson("japan.geojson");
+
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            _mp3Path = Path.Combine(baseDir, "eew_alert.mp3");
+            _wavPath = Path.Combine(baseDir, "eew_alert.wav");
+
+            if (File.Exists(_wavPath))
+            {
+                _wavPlayer = new SoundPlayer(_wavPath);
+                _wavPlayer.Load();
+            }
+
+            _autoResetTimer = new System.Windows.Forms.Timer();
+            _autoResetTimer.Interval = 180000;
+            _autoResetTimer.Tick += (s, e) => ResetAlertState();
+
+            this.KeyPreview = true;
+            this.KeyDown += async (s, e) =>
+            {
+                if (e.KeyCode == Keys.T) await RunTestSimulationAsync();
+                else if (e.KeyCode == Keys.R) ResetAlertState();
+            };
+
+            this.Load += async (s, e) =>
+            {
+                _wsCts = new CancellationTokenSource();
+                _ = ConnectWolfxWebSocketAsync(_wsCts.Token);
+                _ = ConnectP2PWebSocketAsync(_wsCts.Token);
+
+                // 起動即テスト発動
+                await RunTestSimulationAsync();
+            };
+
+            this.FormClosing += (s, e) =>
+            {
+                StopSound();
+                _wsCts?.Cancel();
+            };
+        }
+
+        private void PlayAlertSound()
+        {
+            if (File.Exists(_mp3Path))
+            {
+                try
+                {
+                    mciSendString("close eew_sound", null, 0, IntPtr.Zero);
+                    mciSendString($"open \"{_mp3Path}\" type mpegvideo alias eew_sound", null, 0, IntPtr.Zero);
+                    mciSendString("play eew_sound from 0", null, 0, IntPtr.Zero);
+                    return;
+                }
+                catch { }
+            }
+            if (_wavPlayer != null)
+            {
+                try { _wavPlayer.Play(); } catch { }
+            }
+        }
+
+        private void StopSound()
+        {
+            try { mciSendString("close eew_sound", null, 0, IntPtr.Zero); } catch { }
+            try { _wavPlayer?.Stop(); } catch { }
+        }
+
+        private void ResetAlertState()
+        {
+            _autoResetTimer.Stop();
+            StopSound();
+            _isAlertActive = false;
+            _isPreRedTelop = false;
+            _currentEewId = "";
+            _warnedPrefectures.Clear();
+            this.Invalidate();
+        }
+
+        // ==========================================
+        // 1. GeoJSON 読み込み処理
+        // ==========================================
+        private void LoadJapanGeoJson(string filePath)
+        {
+            string fullPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, filePath);
+            if (!File.Exists(fullPath)) return;
+
+            try
+            {
+                string json = File.ReadAllText(fullPath, Encoding.UTF8);
+                using (JsonDocument doc = JsonDocument.Parse(json))
+                {
+                    if (!doc.RootElement.TryGetProperty("features", out JsonElement features)) return;
+
+                    foreach (JsonElement feature in features.EnumerateArray())
+                    {
+                        string rawPrefName = "";
+                        if (feature.TryGetProperty("properties", out JsonElement props))
+                        {
+                            string[] keys = new string[] { "nam_ja", "name_ja", "N03_001", "name", "pref" };
+                            foreach (string k in keys)
+                            {
+                                if (props.TryGetProperty(k, out JsonElement val) && val.ValueKind == JsonValueKind.String)
+                                {
+                                    rawPrefName = val.GetString() ?? "";
+                                    if (!string.IsNullOrEmpty(rawPrefName)) break;
+                                }
+                            }
+                        }
+
+                        string shortPref = ExtractPrefectureShortName(rawPrefName);
+                        if (string.IsNullOrEmpty(shortPref)) continue;
+
+                        if (!feature.TryGetProperty("geometry", out JsonElement geom)) continue;
+                        string geomType = geom.GetProperty("type").GetString() ?? "";
+                        JsonElement coords = geom.GetProperty("coordinates");
+
+                        if (!_geoPolygons.ContainsKey(shortPref))
+                        {
+                            _geoPolygons[shortPref] = new ArrayList();
+                        }
+
+                        if (geomType == "Polygon")
+                        {
+                            AddPolygonRings(shortPref, coords);
+                        }
+                        else if (geomType == "MultiPolygon")
+                        {
+                            foreach (JsonElement poly in coords.EnumerateArray())
+                            {
+                                AddPolygonRings(shortPref, poly);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void AddPolygonRings(string shortPref, JsonElement polygonCoords)
+        {
+            if (polygonCoords.GetArrayLength() == 0) return;
+            JsonElement outerRing = polygonCoords[0];
+
+            ArrayList pts = new ArrayList();
+            foreach (JsonElement coord in outerRing.EnumerateArray())
+            {
+                if (coord.GetArrayLength() >= 2)
+                {
+                    float lon = (float)coord[0].GetDouble();
+                    float lat = (float)coord[1].GetDouble();
+                    pts.Add(new PointF(lon, lat));
+                }
+            }
+
+            if (pts.Count >= 3)
+            {
+                ArrayList? list = _geoPolygons[shortPref] as ArrayList;
+                list?.Add((PointF[])pts.ToArray(typeof(PointF)));
+            }
+        }
+
+        // ==========================================
+        // 2. Wolfx API WebSocket受信
+        // ==========================================
+        private async Task ConnectWolfxWebSocketAsync(CancellationToken token)
+        {
+            var uri = new Uri("wss://ws-api.wolfx.jp/jma_eew");
+            while (!token.IsCancellationRequested)
+            {
+                using (var ws = new ClientWebSocket())
+                {
+                    try
+                    {
+                        await ws.ConnectAsync(uri, token);
+                        byte[] buffer = new byte[16384];
+                        var segment = new ArraySegment<byte>(buffer);
+
+                        while (ws.State == WebSocketState.Open && !token.IsCancellationRequested)
+                        {
+                            var result = await ws.ReceiveAsync(segment, token);
+                            if (result.MessageType == WebSocketMessageType.Close) break;
+
+                            string jsonStr = Encoding.UTF8.GetString(buffer, 0, result.Count);
+                            ProcessWolfxJson(jsonStr);
+                        }
+                    }
+                    catch
+                    {
+                        await Task.Delay(3000, token);
+                    }
+                }
+            }
+        }
+
+        private void ProcessWolfxJson(string jsonStr)
+        {
+            try
+            {
+                using (JsonDocument doc = JsonDocument.Parse(jsonStr))
+                {
+                    JsonElement root = doc.RootElement;
+                    if (!root.TryGetProperty("EventID", out JsonElement idElem)) return;
+                    string id = idElem.GetString() ?? "";
+                    if (string.IsNullOrEmpty(id)) return;
+
+                    if (root.TryGetProperty("isCancel", out JsonElement cancelElem) && cancelElem.GetBoolean())
+                    {
+                        if (_currentEewId == id && this.IsHandleCreated)
+                        {
+                            this.Invoke((Action)(() => ResetAlertState()));
+                        }
+                        return;
+                    }
+
+                    bool isWarn = root.TryGetProperty("isWarn", out JsonElement warnElem) && warnElem.GetBoolean();
+                    if (!isWarn) return; string hypoName = root.TryGetProperty("Hypocenter", out JsonElement hypoElem) ? (hypoElem.GetString() ?? "不明") : "不明";
+                    double lat = root.TryGetProperty("Latitude", out JsonElement latElem) && latElem.ValueKind == JsonValueKind.Number ? latElem.GetDouble() : 0;
+                    double lon = root.TryGetProperty("Longitude", out JsonElement lonElem) && lonElem.ValueKind == JsonValueKind.Number ? lonElem.GetDouble() : 0;
+                    ArrayList newPrefs = new ArrayList();
+                    if (root.TryGetProperty("WarnArea", out JsonElement warnAreaElem) && warnAreaElem.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement area in warnAreaElem.EnumerateArray())
+                        {
+                            string areaName = area.ValueKind == JsonValueKind.String
+                            ? (area.GetString() ?? "")
+                            : (area.TryGetProperty("Chiiki", out JsonElement cElem) ? (cElem.GetString() ?? "") : "");
+                            string pref = ExtractPrefectureShortName(areaName);
+                            if (!string.IsNullOrEmpty(pref)) newPrefs.Add(pref);
+                        }
+                    }
+                    TriggerOrUpdateAlert(id, hypoName, lat, lon, (string[])newPrefs.ToArray(typeof(string)));
+                }
+            }
+            catch { }
+        }
+        // ==========================================
+        // 3. P2P地震情報 WebSocket受信
+        // ==========================================
+        private async Task ConnectP2PWebSocketAsync(CancellationToken token)
+        {
+            var uri = new Uri("wss://api.p2pquake.net/v2/ws");
+            while (!token.IsCancellationRequested)
+            {
+                using (var ws = new ClientWebSocket())
+                {
+                    try
+                    {
+                        await ws.ConnectAsync(uri, token);
+                        byte[] buffer = new byte[16384];
+                        var segment = new ArraySegment<byte>(buffer);
+                        while (ws.State == WebSocketState.Open && !token.IsCancellationRequested)
+                        {
+                            var result = await ws.ReceiveAsync(segment, token);
+                            if (result.MessageType == WebSocketMessageType.Close) break;
+                            string jsonStr = Encoding.UTF8.GetString(buffer, 0, result.Count);
+                            ProcessP2PJson(jsonStr);
+                        }
+                    }
+                    catch
+                    {
+                        await Task.Delay(3000, token);
+                    }
+                }
+            }
+        }
+        private void ProcessP2PJson(string jsonStr)
+        {
+            try
+            {
+                using (JsonDocument doc = JsonDocument.Parse(jsonStr))
+                {
+                    JsonElement root = doc.RootElement;
+                    if (!root.TryGetProperty("code", out JsonElement codeElem)) return;
+                    if (codeElem.GetInt32() != 556) return;
+                    if (root.TryGetProperty("cancelled", out JsonElement cancelElem) && cancelElem.GetBoolean())
+                    {
+                        if (this.IsHandleCreated)
+                        {
+                            this.Invoke((Action)(() => ResetAlertState()));
+                        }
+                        return;
+                    }
+                    string id = root.TryGetProperty("id", out JsonElement idElem) ? (idElem.GetString() ?? "") : "";
+                    string hypoName = "不明";
+                    double lat = 0, lon = 0;
+                    if (root.TryGetProperty("earthquake", out JsonElement eqElem) &&
+                    eqElem.TryGetProperty("hypocenter", out JsonElement hypoElem))
+                    {
+                        if (hypoElem.TryGetProperty("name", out JsonElement nameElem))
+                            hypoName = nameElem.GetString() ?? "不明";
+                        if (hypoElem.TryGetProperty("latitude", out JsonElement latElem) && latElem.ValueKind == JsonValueKind.Number)
+                            lat = latElem.GetDouble();
+                        if (hypoElem.TryGetProperty("longitude", out JsonElement lonElem) && lonElem.ValueKind == JsonValueKind.Number)
+                            lon = lonElem.GetDouble();
+                    }
+                    ArrayList newPrefs = new ArrayList();
+                    if (root.TryGetProperty("areas", out JsonElement areasElem) && areasElem.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement area in areasElem.EnumerateArray())
+                        {
+                            if (area.TryGetProperty("name", out JsonElement areaNameElem))
+                            {
+                                string pref = ExtractPrefectureShortName(areaNameElem.GetString() ?? "");
+                                if (!string.IsNullOrEmpty(pref)) newPrefs.Add(pref);
+                            }
+                        }
+                    }
+                    TriggerOrUpdateAlert(id, hypoName, lat, lon, (string[])newPrefs.ToArray(typeof(string)));
+                }
+            }
+            catch { }
+        }
+        // ==========================================
+        // 4. 警報発令・先行赤テロップ・続報更新の共通制御
+        // ==========================================
+        private void TriggerOrUpdateAlert(string id, string hypoName, double lat, double lon, string[] newPrefs)
+        {
+            if (!this.IsHandleCreated) return;
+            this.Invoke((Action)(async () =>
+            {
+                bool isFirstReport = (_currentEewId != id);
+                if (isFirstReport)
+                {
+                    _currentEewId = id;
+                    _warnedPrefectures.Clear();
+                    _isAlertActive = true;
+                    _isPreRedTelop = true;
+                    PlayAlertSound();
+                }
+                _hypocenterName = hypoName;
+                if (lat > 0 && lon > 0)
+                {
+                    _hypoLat = lat;
+                    _hypoLon = lon;
+                }
+                foreach (string p in newPrefs)
+                {
+                    if (!_warnedPrefectures.Contains(p))
+                    {
+                        _warnedPrefectures.Add(p);
+                    }
+                }
+                _autoResetTimer.Stop();
+                _autoResetTimer.Start();
+                this.Invalidate();
+                if (isFirstReport)
+                {
+                    await Task.Delay(1500);
+                    if (_currentEewId == id && _isAlertActive)
+                    {
+                        _isPreRedTelop = false;
+                        this.Invalidate();
+                    }
+                }
+            }));
+        }
+        private string ExtractPrefectureShortName(string areaName)
+        {
+            if (string.IsNullOrWhiteSpace(areaName)) return "";
+            if (areaName.StartsWith("北海道")) return "北海道";
+            var match = Regex.Match(areaName, @"^(東京都|大阪府|京都府|.{2,3}県)");
+            if (match.Success)
+            {
+                string full = match.Value;
+                return full.Substring(0, full.Length - 1);
+            }
+            return areaName;
+        }
+        // ==========================================
+        // 5. 画面描画
+        // ==========================================
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (_isAlertActive && _isPreRedTelop)
+            {
+                DrawPreRedTelop(g);
+                return;
+            }
+            int mapWidth = 380;
+            Rectangle mapRect = new Rectangle(0, 0, mapWidth, this.ClientSize.Height);
+            Rectangle panelRect = new Rectangle(mapWidth, 0, this.ClientSize.Width - mapWidth, this.ClientSize.Height);
+            DrawMapArea(g, mapRect);
+            DrawTelopPanel(g, panelRect);
+        }
+        private void DrawPreRedTelop(Graphics g)
+        {
+            using (var bgBrush = new SolidBrush(Color.FromArgb(10, 32, 68)))
+            {
+                g.FillRectangle(bgBrush, this.ClientRectangle);
+            }
+            int boxW = 420;
+            int boxH = 74;
+            int x = (this.ClientSize.Width - boxW) / 2;
+            int y = (this.ClientSize.Height - boxH) / 2;
+            Rectangle rect = new Rectangle(x, y, boxW, boxH);
+            using (var redBrush = new SolidBrush(Color.FromArgb(215, 15, 20)))
+            using (var whitePen = new Pen(Color.White, 3.5f))
+            using (var font = new Font("Meiryo UI", 32, FontStyle.Bold))
+            {
+                g.FillRectangle(redBrush, rect);
+                g.DrawRectangle(whitePen, rect);
+                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString("緊急地震速報", font, Brushes.White, rect, sf);
+            }
+        }
+        private void DrawMapArea(Graphics g, Rectangle rect)
+        {
+            using (var seaBrush = new SolidBrush(Color.FromArgb(12, 48, 95)))
+            {
+                g.FillRectangle(seaBrush, rect);
+            }
+            if (_geoPolygons.Count == 0) return;
+            float minLon = 128.0f, maxLon = 146.5f;
+            float minLat = 30.0f, maxLat = 45.8f;
+            if (_isAlertActive && _warnedPrefectures.Count > 0)
+            {
+                float tMinLon = (float)_hypoLon, tMaxLon = (float)_hypoLon;
+                float tMinLat = (float)_hypoLat, tMaxLat = (float)_hypoLat;
+                foreach (string pref in _warnedPrefectures)
+                {
+                    if (!_geoPolygons.ContainsKey(pref)) continue;
+                    ArrayList? polyList = _geoPolygons[pref] as ArrayList;
+                    if (polyList == null) continue;
+                    foreach (PointF[] poly in polyList)
+                    {
+                        foreach (PointF pt in poly)
+                        {
+                            if (Math.Abs(pt.X - _hypoLon) < 6.0 && Math.Abs(pt.Y - _hypoLat) < 6.0)
+                            {
+                                if (pt.X < tMinLon) tMinLon = pt.X;
+                                if (pt.X > tMaxLon) tMaxLon = pt.X;
+                                if (pt.Y < tMinLat) tMinLat = pt.Y;
+                                if (pt.Y > tMaxLat) tMaxLat = pt.Y;
+                            }
+                        }
+                    }
+                }
+                float pad = 0.8f;
+                minLon = tMinLon - pad;
+                maxLon = tMaxLon + pad;
+                minLat = tMinLat - pad;
+                maxLat = tMaxLat + pad;
+            }
+            double cosLat = Math.Cos((minLat + maxLat) * 0.5 * Math.PI / 180.0);
+            double spanX = (maxLon - minLon) * cosLat;
+            double spanY = maxLat - minLat;
+            double scaleX = rect.Width / spanX;
+            double scaleY = rect.Height / spanY;
+            double scale = Math.Min(scaleX, scaleY);
+            double centerLon = (minLon + maxLon) * 0.5;
+            double centerLat = (minLat + maxLat) * 0.5;
+            PointF ToScreen(double lon, double lat)
+            {
+                float x = (float)(rect.X + rect.Width * 0.5 + (lon - centerLon) * cosLat * scale);
+                float y = (float)(rect.Y + rect.Height * 0.5 - (lat - centerLat) * scale);
+                return new PointF(x, y);
+            }
+            g.SetClip(rect);
+            using (var normalBrush = new SolidBrush(Color.FromArgb(45, 135, 185)))
+            using (var warnBrush = new SolidBrush(Color.FromArgb(245, 225, 110)))
+            using (var borderPen = new Pen(Color.FromArgb(18, 55, 95), 1.0f))
+            {
+                foreach (DictionaryEntry entry in _geoPolygons)
+                {
+                    string prefKey = entry.Key?.ToString() ?? "";
+                    bool isWarned = _isAlertActive && _warnedPrefectures.Contains(prefKey);
+                    Brush fillBrush = isWarned ? warnBrush : normalBrush;
+                    ArrayList? polyList = entry.Value as ArrayList;
+                    if (polyList == null) continue;
+                    foreach (PointF[] poly in polyList)
+                    {
+                        PointF[] screenPts = new PointF[poly.Length];
+                        for (int i = 0; i < poly.Length; i++)
+                        {
+                            screenPts[i] = ToScreen(poly[i].X, poly[i].Y);
+                        }
+                        g.FillPolygon(fillBrush, screenPts);
+                        g.DrawPolygon(borderPen, screenPts);
+                    }
+                }
+            }
+            if (_isAlertActive && _hypoLat > 0 && _hypoLon > 0)
+            {
+                PointF hypoPt = ToScreen(_hypoLon, _hypoLat);
+                using (var outlinePen = new Pen(Color.FromArgb(200, 30, 30), 7f))
+                using (var innerPen = new Pen(Color.FromArgb(235, 190, 190), 3f))
+                {
+                    g.DrawLine(outlinePen, hypoPt.X - 12, hypoPt.Y - 12, hypoPt.X + 12, hypoPt.Y + 12);
+                    g.DrawLine(outlinePen, hypoPt.X + 12, hypoPt.Y - 12, hypoPt.X - 12, hypoPt.Y + 12);
+                    g.DrawLine(innerPen, hypoPt.X - 12, hypoPt.Y - 12, hypoPt.X + 12, hypoPt.Y + 12);
+                    g.DrawLine(innerPen, hypoPt.X + 12, hypoPt.Y - 12, hypoPt.X - 12, hypoPt.Y + 12);
+                }
+            }
+            g.ResetClip();
+        }
+        private void DrawTelopPanel(Graphics g, Rectangle rect)
+        {
+            using (var bgBrush = new SolidBrush(Color.FromArgb(10, 32, 68)))
+            {
+                g.FillRectangle(bgBrush, rect);
+            }
+            if (!_isAlertActive)
+            {
+                using (var font = new Font("Meiryo UI", 18, FontStyle.Bold))
+                using (var brush = new SolidBrush(Color.LightGray))
+                {
+                    g.DrawString("緊急地震速報（警報） リアルタイム監視中...（[T]キーでテスト / [R]キーでリセット）", font, brush, rect.X + 30, rect.Y + 160);
+                }
+                return;
+            }
+            Rectangle headerRect = new Rectangle(rect.X, rect.Y, rect.Width, 65);
+            using (var redBrush = new SolidBrush(Color.FromArgb(190, 20, 25)))
+            using (var titleFont = new Font("Meiryo UI", 28, FontStyle.Bold))
+            {
+                g.FillRectangle(redBrush, headerRect);
+                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString("緊急地震速報（警報）", titleFont, Brushes.White, headerRect, sf);
+            }
+            Rectangle subRect = new Rectangle(rect.X + 30, rect.Y + 75, rect.Width - 60, 50);
+            using (var subFont = new Font("Meiryo UI", 22, FontStyle.Bold))
+            {
+                g.DrawString($"{_hypocenterName}で地震", subFont, Brushes.White, subRect.X, subRect.Y);
+                StringFormat rightSf = new StringFormat { Alignment = StringAlignment.Far };
+                g.DrawString("強い揺れに警戒", subFont, Brushes.White, subRect, rightSf);
+            }
+            Rectangle listRect = new Rectangle(rect.X + 20, rect.Y + 135, rect.Width - 40, rect.Height - 145);
+            string[] prefsArray = (string[])_warnedPrefectures.ToArray(typeof(string));
+            DrawPrefectureList(g, listRect, prefsArray);
+        }
+        private void DrawPrefectureList(Graphics g, Rectangle rect, string[] prefs)
+        {
+            if (prefs.Length == 0) return;
+            float fontSize = prefs.Length <= 10 ? 32f : (prefs.Length <= 18 ? 26f : 20f);
+            using (var font = new Font("Meiryo UI", fontSize, FontStyle.Bold))
+            {
+                int maxPerRow = 5;
+                int rowHeight = (int)(fontSize * 1.8f);
+                int totalRows = (int)Math.Ceiling((double)prefs.Length / maxPerRow);
+                for (int r = 0; r < totalRows; r++)
+                {
+                    int startIdx = r * maxPerRow;
+                    int count = Math.Min(maxPerRow, prefs.Length - startIdx);
+                    string lineText = string.Join("　", prefs, startIdx, count);
+                    SizeF textSize = g.MeasureString(lineText, font);
+                    float drawX = rect.X + (rect.Width - textSize.Width) / 2f;
+                    float drawY = rect.Y + (r * rowHeight);
+                    g.DrawString(lineText, font, Brushes.White, drawX, drawY);
+                }
+            }
+        }
+        // ==========================================
+        // 6. テストシミュレーション
+        // ==========================================
+        private async Task RunTestSimulationAsync()
+        {
+            string testId = "test_" + DateTime.Now.Ticks;
+            ProcessWolfxJson($@"{{""EventID"":""{testId}"",""isWarn"":true,""isCancel"":false,""Hypocenter"":""千葉県北西部"",""Latitude"":35.6,""Longitude"":140.1,""WarnArea"":[""千葉県北西部"",""東京都２３区"",""神奈川県東部""]}}");
+            await Task.Delay(3500);
+            if (_currentEewId != testId) return;
+            ProcessWolfxJson($@"{{""EventID"":""{testId}"",""isWarn"":true,""isCancel"":false,""Hypocenter"":""千葉県北西部"",""Latitude"":35.6,""Longitude"":140.1,""WarnArea"":[""埼玉県南部"",""茨城県南部""]}}");
+            await Task.Delay(2500);
+            if (_currentEewId != testId) return;
+            ProcessWolfxJson($@"{{""EventID"":""{testId}"",""isWarn"":true,""isCancel"":false,""Hypocenter"":""千葉県北西部"",""Latitude"":35.6,""Longitude"":140.1,""WarnArea"":[""栃木県南部"",""群馬県南部""]}}");
+        }
+    }
+}
+
