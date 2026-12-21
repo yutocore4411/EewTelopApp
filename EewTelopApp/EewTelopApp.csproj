@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -7,5 +7,12 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+
+  <!-- 地図・音声ファイルは exe の隣にコピーする（置いてあるときだけ） -->
+  <ItemGroup>
+    <None Include="eew_area.geojson" CopyToOutputDirectory="PreserveNewest" Condition="Exists('eew_area.geojson')" />
+    <None Include="eew_alert.mp3" CopyToOutputDirectory="PreserveNewest" Condition="Exists('eew_alert.mp3')" />
+    <None Include="eew_alert.wav" CopyToOutputDirectory="PreserveNewest" Condition="Exists('eew_alert.wav')" />
+  </ItemGroup>
 
 </Project>

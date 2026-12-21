@@ -361,3 +361,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# アプリが出力するログ
+eew_log.txt
+eew_log.txt.old
